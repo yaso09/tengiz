@@ -2,8 +2,10 @@ package health
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yaso09/tengiz/internal/config"
@@ -21,8 +23,26 @@ func TestNewChecker(t *testing.T) {
 }
 
 func TestCheckOnceSuccess(t *testing.T) {
+	if err := checkOnceWithStatus(t, http.StatusOK); err != nil {
+		t.Fatalf("CheckOnce: %v", err)
+	}
+}
+
+func TestCheckOnceUnhealthy(t *testing.T) {
+	if err := checkOnceWithStatus(t, http.StatusServiceUnavailable); err == nil {
+		t.Fatal("CheckOnce returned nil for a 503 response")
+	}
+}
+
+func checkOnceWithStatus(t *testing.T, status int) error {
+	t.Helper()
+	var called atomic.Bool
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		called.Store(true)
+		if r.URL.Path != "/health" {
+			t.Errorf("health check path = %q, want /health", r.URL.Path)
+		}
+		w.WriteHeader(status)
 	}))
 	defer ts.Close()
 
@@ -31,7 +51,7 @@ func TestCheckOnceSuccess(t *testing.T) {
 
 	app := types.AppEntry{
 		Name: "testapp",
-		Port: 9999,
+		Port: ts.Listener.Addr().(*net.TCPAddr).Port,
 		Config: types.AppConfig{
 			HealthCheck: &types.HealthCheckConfig{
 				Enabled:  true,
@@ -41,13 +61,16 @@ func TestCheckOnceSuccess(t *testing.T) {
 			},
 		},
 	}
-	store.SaveApp(app)
+	if err := store.SaveApp(app); err != nil {
+		t.Fatal(err)
+	}
 
 	c := New(rt, store)
-	err := c.CheckOnce(context.Background(), "testapp")
-	if err == nil {
-		t.Error("expected connection refused error (port 9999 is not a server)")
+	err := c.CheckOnce(context.Background(), app.Name)
+	if !called.Load() {
+		t.Fatal("CheckOnce did not contact the test server")
 	}
+	return err
 }
 
 func TestCheckOnceNoHealthConfig(t *testing.T) {
